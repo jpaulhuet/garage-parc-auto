@@ -55,6 +55,10 @@ label { display: block; margin-top: 8px; }
 .tv { font-size: 22px; }
 #messageTableau { color: #ffd166; }
 #profilUtilisateur { color: #75e6a4; }
+#rechercheVehicules { background:#172a40; padding:14px; border-radius:10px; margin-bottom:15px; }
+#rechercheVehicules select { width:100%; padding:12px; margin:6px 0; border:0; border-radius:7px; font:inherit; box-sizing:border-box; }
+#rechercheVehicules .filtres { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:12px; }
+.tv #rechercheVehicules { display:none !important; }
 </style>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 </head>
@@ -170,6 +174,26 @@ label { display: block; margin-top: 8px; }
 </section>
 <section id="tableauDeBord" hidden>
   <h2>Tableau de bord atelier</h2>
+  <div id="rechercheVehicules">
+    <h3>Rechercher un véhicule</h3>
+    <label for="recherchePlaque">Recherche par immatriculation</label>
+    <input id="recherchePlaque" type="search" placeholder="Ex. GC, 936, ZX..." autocomplete="off">
+    <div class="filtres">
+      <div><label for="choixVehicule">Sélectionner un véhicule</label>
+      <select id="choixVehicule"><option value="">Tous les véhicules</option></select></div>
+      <div><label for="triVehicules">Classer par</label>
+      <select id="triVehicules">
+        <option value="az">Immatriculation (A → Z)</option>
+        <option value="za">Immatriculation (Z → A)</option>
+        <option value="service">Service</option>
+        <option value="kmDesc">Kilométrage décroissant</option>
+        <option value="kmAsc">Kilométrage croissant</option>
+        <option value="revision">Urgence de révision</option>
+      </select></div>
+    </div>
+    <button id="resetRecherche" type="button" class="annuler">Afficher tous les véhicules</button>
+    <p id="nombreVehicules" aria-live="polite"></p>
+  </div>
   <p id="messageTableau"></p>
   <div id="liste"></div>
 </section>
@@ -336,10 +360,61 @@ async function chargerVehiculesSupabase() {
   }
 }
 
+const recherchePlaque = document.getElementById("recherchePlaque");
+const choixVehicule = document.getElementById("choixVehicule");
+const triVehicules = document.getElementById("triVehicules");
+const nombreVehicules = document.getElementById("nombreVehicules");
+const normaliserRecherche = valeur => String(valeur ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+const comparerPlaques = (a,b) => normaliserRecherche(a.plaque).localeCompare(normaliserRecherche(b.plaque), "fr", {numeric:true});
+function urgenceRevision(v) {
+  const j = jours(v.revision);
+  const reste = [v.km,v.dernierKm,v.intervalle].every(x => x != null && x !== "" && Number.isFinite(Number(x)))
+    ? Number(v.dernierKm)+Number(v.intervalle)-Number(v.km) : Infinity;
+  if (j !== null && j < 0 || reste <= 0) return 0;
+  if (j !== null && j <= 15 || reste <= 1000) return 1;
+  if (j !== null && j <= 30) return 2;
+  return j === null && reste === Infinity ? 4 : 3;
+}
+function actualiserChoixVehicules() {
+  const ancien = choixVehicule.value;
+  choixVehicule.replaceChildren(new Option("Tous les véhicules", ""));
+  [...voitures].sort(comparerPlaques).forEach(v => {
+    choixVehicule.add(new Option(v.plaque + (v.modele ? " — " + v.modele : ""), String(v.id)));
+  });
+  choixVehicule.value = voitures.some(v => String(v.id) === ancien) ? ancien : "";
+}
+function reinitialiserRecherche() {
+  recherchePlaque.value = "";
+  choixVehicule.value = "";
+  triVehicules.value = "az";
+}
+recherchePlaque.oninput = () => { choixVehicule.value = ""; afficher(); };
+choixVehicule.onchange = () => { recherchePlaque.value = ""; afficher(); };
+triVehicules.onchange = afficher;
+document.getElementById("resetRecherche").onclick = () => { reinitialiserRecherche(); afficher(); };
+
 function afficher() {
   const liste = document.getElementById("liste");
   liste.replaceChildren();
 
+  actualiserChoixVehicules();
+  const tv = document.body.classList.contains("tv");
+  const q = normaliserRecherche(recherchePlaque.value);
+  const selection = choixVehicule.value;
+  const visibles = voitures.filter(v => tv || ((!selection || String(v.id) === selection) && normaliserRecherche(v.plaque).includes(q)));
+  const tri = tv ? "az" : triVehicules.value;
+  visibles.sort((a,b) => {
+    if (tri === "za") return comparerPlaques(b,a);
+    if (tri === "service") return String(a.service || "\uffff").localeCompare(String(b.service || "\uffff"), "fr") || comparerPlaques(a,b);
+    if (tri === "kmDesc" || tri === "kmAsc") {
+      if (a.km == null || a.km === "") return b.km == null || b.km === "" ? comparerPlaques(a,b) : 1;
+      if (b.km == null || b.km === "") return -1;
+      return (tri === "kmDesc" ? Number(b.km)-Number(a.km) : Number(a.km)-Number(b.km)) || comparerPlaques(a,b);
+    }
+    if (tri === "revision") return urgenceRevision(a)-urgenceRevision(b) || comparerPlaques(a,b);
+    return comparerPlaques(a,b);
+  });
+  nombreVehicules.textContent = visibles.length + " / " + voitures.length + " véhicule(s)";
   if (voitures.length === 0) {
     const p = document.createElement("p");
     p.textContent = "Aucun véhicule enregistré dans Supabase.";
@@ -347,7 +422,11 @@ function afficher() {
     return;
   }
 
-  voitures.forEach(v => {
+  if (!visibles.length) {
+    liste.textContent = "Aucun véhicule correspondant à votre recherche.";
+    return;
+  }
+  visibles.forEach(v => {
     const rev = alerte(v.revision);
     const ct = alerte(v.ct);
     const pollution = alerte(v.pollution);
@@ -615,6 +694,7 @@ async function verifierConnexion() {
   } else {
     estAdmin = false;
     voitures = [];
+    reinitialiserRecherche();
     gestion.hidden = true;
     profilUtilisateur.textContent = "";
     reinitialiserFormulaire();
@@ -666,6 +746,7 @@ deconnexion.onclick = async () => {
   }
 
   voitures = [];
+  reinitialiserRecherche();
   estAdmin = false;
   reinitialiserFormulaire();
   await verifierConnexion();
