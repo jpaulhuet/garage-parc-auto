@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -49,6 +48,7 @@ label { display: block; margin-top: 8px; }
 .danger { color: #ff7070; }
 .success { color: #75e6a4; }
 [hidden] { display: none !important; }
+.tv #importLVNET,
 .tv #gestion,
 .tv #deconnexion,
 .tv .actions { display: none !important; }
@@ -159,6 +159,15 @@ label { display: block; margin-top: 8px; }
   </form>
 </section>
 
+<section id="importLVNET" hidden>
+  <h2>Actualisation des kilométrages LVNET</h2>
+  <p>Importer le CSV du listing des véhicules (Nom, Compteur).</p>
+  <input type="file" id="fichierLVNET" accept=".csv,text/csv">
+  <button id="analyserLVNET" type="button">Analyser le fichier</button>
+  <button id="validerLVNET" type="button" hidden>Actualiser les kilométrages</button>
+  <p id="rapportLVNET" style="white-space:pre-wrap" aria-live="polite"></p>
+  <div id="apercuLVNET" style="max-height:320px;overflow:auto"></div>
+</section>
 <section id="tableauDeBord" hidden>
   <h2>Tableau de bord atelier</h2>
   <p id="messageTableau"></p>
@@ -475,7 +484,102 @@ function afficher() {
   });
 }
 
+const moduleLVNET = document.getElementById("importLVNET");
+const fichierLVNET = document.getElementById("fichierLVNET");
+const rapportLVNET = document.getElementById("rapportLVNET");
+const apercuLVNET = document.getElementById("apercuLVNET");
+const analyserLVNET = document.getElementById("analyserLVNET");
+const validerLVNET = document.getElementById("validerLVNET");
+let candidatsLVNET = [];
+let importEnCours = false;
+const normaliserPlaque = p => String(p ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+function viderApercuLVNET() {
+  candidatsLVNET = [];
+  validerLVNET.hidden = true;
+  apercuLVNET.replaceChildren();
+  rapportLVNET.textContent = "";
+}
+fichierLVNET.onchange = viderApercuLVNET;
+function lireCSVLVNET(texte) {
+  const lignes = []; let ligne = [], champ = "", cite = false;
+  texte = texte.replace(/^\uFEFF/, "");
+  for (let i=0; i<texte.length; i++) {
+    const c = texte[i];
+    if (c === '"') {
+      if (cite && texte[i+1] === '"') { champ += '"'; i++; }
+      else cite = !cite;
+    } else if (!cite && c === ',') { ligne.push(champ); champ = ""; }
+    else if (!cite && (c === '\n' || c === '\r')) {
+      if (c === '\r' && texte[i+1] === '\n') i++;
+      ligne.push(champ); if (ligne.some(x=>x.trim())) lignes.push(ligne);
+      ligne=[]; champ="";
+    } else champ += c;
+  }
+  if (cite) throw new Error("CSV mal formé");
+  ligne.push(champ); if (ligne.some(x=>x.trim())) lignes.push(ligne);
+  if (!lignes.length || lignes[0].map(x=>x.trim().toLowerCase()).join(',') !== 'nom,compteur')
+    throw new Error("Colonnes attendues : Nom,Compteur");
+  return lignes.slice(1);
+}
+analyserLVNET.onclick = async () => {
+  if (!estAdmin || importEnCours) return;
+  viderApercuLVNET();
+  const fichier = fichierLVNET.files[0];
+  if (!fichier) { rapportLVNET.textContent = "Sélectionnez un fichier CSV."; return; }
+  analyserLVNET.disabled = fichierLVNET.disabled = true;
+  try {
+    const lignes = lireCSVLVNET(await fichier.text());
+    const {data,error} = await db.from("vehicules").select("id,immatriculation,kilometrage_actuel,kilometrage_derniere_revision");
+    if(error) throw error;
+    const comptes = new Map();
+    for(const l of lignes) { const p=normaliserPlaque(l[0]); comptes.set(p,(comptes.get(p)||0)+1); }
+    let ignores=0, absents=0, inchanges=0, doublons=0;
+    for(const l of lignes) {
+      const p=normaliserPlaque(l[0]);
+      const m=String(l[1]??"").trim().match(/^(\d+)\|1$/);
+      const km=m?Number(m[1]):0;
+      if(l.length!==2 || !p || !m || !Number.isSafeInteger(km) || km<=0 || km>2147483647) { ignores++; continue; }
+      const vs=(data||[]).filter(v=>normaliserPlaque(v.immatriculation)===p);
+      if(comptes.get(p)!==1 || vs.length>1) { doublons++; continue; }
+      if(!vs.length) { absents++; continue; }
+      const v=vs[0];
+      if(km<=Number(v.kilometrage_actuel??0) || km<Number(v.kilometrage_derniere_revision??0)) { inchanges++; continue; }
+      candidatsLVNET.push({plaque:v.immatriculation,km});
+      const el=document.createElement("p");
+      el.textContent=v.immatriculation+" : "+(v.kilometrage_actuel??0)+" → "+km+" km";
+      apercuLVNET.appendChild(el);
+    }
+    rapportLVNET.textContent=`${lignes.length} lignes • ${candidatsLVNET.length} mises à jour proposées\n${ignores} compteurs invalides ou types autres que 1 • ${absents} absents du parc • ${inchanges} inchangés ou inférieurs • ${doublons} doublons ignorés`;
+    validerLVNET.hidden=!candidatsLVNET.length;
+  } catch(e) { viderApercuLVNET(); rapportLVNET.textContent="Analyse impossible : "+e.message; }
+  finally { analyserLVNET.disabled=fichierLVNET.disabled=false; }
+};
+validerLVNET.onclick = async () => {
+  if(!estAdmin || importEnCours || !candidatsLVNET.length) return;
+  if(!confirm("Confirmer les "+candidatsLVNET.length+" mises à jour proposées ?")) return;
+  importEnCours=true;
+  const lot=[...candidatsLVNET];
+  validerLVNET.disabled=analyserLVNET.disabled=fichierLVNET.disabled=true;
+  let ok=0, ignores=0; const erreurs=[];
+  try {
+    for(const v of lot) {
+      try {
+        const {data,error}=await db.rpc("admin_importer_km_lvnet",{p_immatriculation:v.plaque,p_kilometrage:v.km});
+        if(error) throw error;
+        if(data===1) ok++; else ignores++;
+      } catch(e) { erreurs.push(v.plaque+" : "+e.message); }
+      rapportLVNET.textContent=`Import en cours : ${ok+ignores+erreurs.length}/${lot.length}`;
+    }
+    viderApercuLVNET();
+    rapportLVNET.textContent=`Import du ${new Date().toLocaleString('fr-FR')} : ${ok} actualisés, ${ignores} ignorés, ${erreurs.length} erreurs.`+(erreurs.length?'\n'+erreurs.join('\n'):'');
+    fichierLVNET.value="";
+    await chargerVehiculesSupabase();
+  } finally { importEnCours=false; validerLVNET.disabled=analyserLVNET.disabled=fichierLVNET.disabled=false; }
+};
+
 async function verifierConnexion() {
+  moduleLVNET.hidden = true;
+  viderApercuLVNET();
   if (!reinitialisation.hidden) return;
 
   const { data, error } = await db.auth.getUser();
@@ -499,6 +603,7 @@ async function verifierConnexion() {
     }
 
     estAdmin = resultat.data === true;
+    moduleLVNET.hidden = !estAdmin;
 
     profilUtilisateur.textContent = estAdmin
       ? "Profil : Administrateur"
@@ -598,6 +703,7 @@ document.getElementById("formulaireReinitialisation").onsubmit =
 
 db.auth.onAuthStateChange(event => {
   if (event === "PASSWORD_RECOVERY") {
+    moduleLVNET.hidden = true;
     reinitialisation.hidden = false;
     connexion.hidden = true;
     gestion.hidden = true;
